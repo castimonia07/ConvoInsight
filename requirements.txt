@@ -1,0 +1,19 @@
+streamlit
+openai-whisper
+torch
+langchain
+langchain-community
+langchain-core
+langchain-mistralai
+chromadb
+langchain-chroma
+sentence-transformers
+huggingface-hub
+pydantic
+python-dotenv
+yt-dlp
+# pydub
+ffmpeg-python
+reportlab
+langchain-google-genai
+langchain-groq
