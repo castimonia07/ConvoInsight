@@ -46,3 +46,25 @@ Thumbs.db
 *.log
 
 
+# Evaluation generated outputs
+evaluation/results/
+
+# Generated transcripts
+evaluation/dataset/transcripts/
+
+# Temporary test files
+evaluation/results/contextualizer_test.txt
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/

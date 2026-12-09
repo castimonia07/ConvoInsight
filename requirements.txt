@@ -17,3 +17,5 @@ ffmpeg-python
 reportlab
 langchain-google-genai
 langchain-groq
+deepeval
+rank-bm25

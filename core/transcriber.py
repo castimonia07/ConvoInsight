@@ -6,15 +6,18 @@ SARVAM_STT_MODEL=os.getenv("SARVAM_STT_MODEL")
 
 WHISPER_MODEL=os.getenv("WHISPER_MODEL", "base")  ## default model is small, you can change it to tiny, base, medium, large, etc. based on your requirements and system capabilities.
 
-_model=None
+import torch
+import whisper
+
+_model = None
 
 def load_model():
     global _model
 
     if _model is None:
-        print(f"loading whisper model: {WHISPER_MODEL}...")
-        _model=whisper.load_model(WHISPER_MODEL,device="cuda")  ## Load the Whisper model on GPU if available, otherwise use CPU
-        print("Whisper model loaded successfully.")
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        print(f"Loading Whisper model: {WHISPER_MODEL} on {device}...")
+        _model = whisper.load_model(WHISPER_MODEL, device=device)
 
     return _model
 

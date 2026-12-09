@@ -8,6 +8,7 @@ summarisation, extraction) is called exactly as before and is never modified.
 Assumes your pipeline file is main.py (the one containing run_pipeline).
 If it has a different name, change the import below.
 """
+import copy
 import html
 import os
 import re
@@ -164,18 +165,22 @@ st.markdown(
 # ------------------------------------------------------------------ #
 DEFAULTS = {
     "result": None,        # raw output of run_pipeline (never modified)
+    "meeting_id": None,    # ID of the currently active meeting
     "messages": [],        # chat history [{"role":..., "content":...}]
     "source_label": None,
     "processed_at": None,
     "pending_prompt": None,
 }
+
+# Deep-copy defaults so mutable values such as the messages list are not shared.
 for _key, _value in DEFAULTS.items():
-    st.session_state.setdefault(_key, _value)
+    st.session_state.setdefault(_key, copy.deepcopy(_value))
 
 
 def reset_session():
+    """Reset all session data, including the active meeting and chat history."""
     for key, value in DEFAULTS.items():
-        st.session_state[key] = value
+        st.session_state[key] = copy.deepcopy(value)
 
 
 # ------------------------------------------------------------------ #
@@ -354,14 +359,19 @@ def render_section_card(section: dict):
 
 
 def render_hero(view: dict):
+    """Show the active meeting title, source, processing time and meeting ID."""
     source = st.session_state.source_label or ""
     processed = st.session_state.processed_at or ""
+    meeting_id = st.session_state.meeting_id or "Unknown"
     st.markdown(
         f"""
         <div class="hero">
           <div class="hero-kicker">Video analysis</div>
           <div class="hero-title" title="{esc(view['title'], quote=True)}">{esc(view['title'])}</div>
-          <div class="hero-meta" title="{esc(source, quote=True)}">{esc(truncate_middle(source))} &nbsp;·&nbsp; Processed {esc(processed)}</div>
+          <div class="hero-meta" title="{esc(source, quote=True)}">
+            {esc(truncate_middle(source))} &nbsp;·&nbsp; Processed {esc(processed)}
+            &nbsp;·&nbsp; Meeting ID: {esc(meeting_id)}
+          </div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -489,6 +499,12 @@ def render_chat(result: dict):
     if prompt:
         with st.chat_message("assistant"):
             try:
+                # Ensure this RAG chain belongs to the currently active meeting.
+                result_meeting_id = result.get("meeting_id")
+                active_meeting_id = st.session_state.meeting_id
+                if not result_meeting_id or result_meeting_id != active_meeting_id:
+                    raise ValueError("Active meeting ID does not match the RAG chain.")
+
                 with st.spinner("Thinking..."):
                     answer = ask_question(result["rag_chain"], prompt)
                 answer = str(answer)
@@ -593,8 +609,11 @@ if process_clicked:
                 new_result = run_pipeline(target, language)
                 status.update(label="Processing complete", state="complete", expanded=False)
 
+            # Save the pipeline result and its meeting ID together.
             st.session_state.result = new_result
+            st.session_state.meeting_id = new_result.get("meeting_id")
             st.session_state.messages = []
+            st.session_state.pending_prompt = None
             st.session_state.source_label = label
             st.session_state.processed_at = datetime.now().strftime("%d %b %Y, %H:%M")
             st.rerun()
