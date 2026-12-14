@@ -123,85 +123,139 @@
 
 
 
+
 import os
 
-from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnablePassthrough, RunnableLambda
-from langchain_core.output_parsers import StrOutputParser
+from dotenv import load_dotenv
+
 from langchain_groq import ChatGroq
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableLambda, RunnablePassthrough
+from langchain_core.output_parsers import StrOutputParser
 
 from core.vector_store import (
-    get_retriever,
+    build_vector_store,
     load_vector_store,
-    build_vector_store
+    get_retriever,
+)
+
+load_dotenv()
+
+
+# --------------------------------------------------
+# 1. LLM CONFIGURATION
+# --------------------------------------------------
+
+GROQ_MODEL = "openai/gpt-oss-120b"
+
+llm = ChatGroq(
+    model=GROQ_MODEL,
+    temperature=0.2,
 )
 
 
-def get_llm():
-    """
-    Initialize the Groq-hosted LLM.
-
-    Temperature 0.2 keeps responses relatively consistent,
-    which is useful for meeting analysis and RAG evaluation.
-    """
-    return ChatGroq(
-        model="openai/gpt-oss-120b",
-        groq_api_key=os.getenv("GROQ_API_KEY"),
-        temperature=0.2
-    )
-
+# --------------------------------------------------
+# 2. FORMAT RETRIEVED DOCUMENTS WITH TIMESTAMPS
+# --------------------------------------------------
 
 def format_docs(docs):
     """
-    Convert retrieved LangChain Document objects into text.
+    Format retrieved chunks and attach their timestamp citations.
 
-    The LLM receives the combined text as its context.
+    Each chunk should contain:
+        start_timestamp
+        end_timestamp
+
+    These fields are added during vector-store creation.
     """
-    return "\n\n".join([doc.page_content for doc in docs])
 
+    formatted_docs = []
+
+    for doc in docs:
+        metadata = doc.metadata or {}
+
+        start_time = metadata.get("start_timestamp")
+        end_time = metadata.get("end_timestamp")
+
+        if start_time and end_time:
+            citation = f"[{start_time}–{end_time}]"
+        else:
+            citation = "[Timestamp unavailable]"
+
+        formatted_docs.append(
+            f"{citation}\n{doc.page_content}"
+        )
+
+    return "\n\n".join(formatted_docs)
+
+
+# --------------------------------------------------
+# 3. CREATE RAG CHAIN
+# --------------------------------------------------
 
 def create_rag_chain(retriever):
     """
-    Create the Retrieval-Augmented Generation pipeline.
+    Create a RAG pipeline:
 
-    Flow:
-    Question -> Retriever -> Context formatting
-    -> Prompt -> LLM -> Final answer
+    User Question
+        ↓
+    Hybrid Retriever
+        ↓
+    Cross-Encoder Reranking (inside retriever)
+        ↓
+    Retrieved Chunks + Timestamp Metadata
+        ↓
+    LLM
+        ↓
+    Answer with Timestamp Citations
     """
 
-    llm = get_llm()
+    system_prompt = """
+You are ConvoInsight, an AI meeting and video intelligence assistant.
 
-    # System prompt restricts answers to the current meeting context.
-    prompt_template = ChatPromptTemplate.from_messages([
-        (
-            "system",
-            """You are ConvoInsight, an AI meeting assistant.
+Your task is to answer questions using ONLY the retrieved meeting
+transcript context.
 
-Answer the user's question ONLY using the retrieved meeting context.
+STRICT RULES:
 
-Rules:
-- Use only information from the current meeting context.
-- Do not use outside knowledge.
-- Do not make assumptions.
-- Do not invent information.
-- If the answer is unavailable, say:
-  "I couldn't find that information in the meeting."
-- Keep your answer concise and direct.
+1. Use only the information available in the retrieved context.
+2. Every factual claim must include a timestamp citation.
+3. Copy timestamp citations EXACTLY as they appear in the context.
+4. Use this citation format:
+   [HH:MM:SS–HH:MM:SS]
+5. Never invent, estimate, or modify timestamps.
+6. If a retrieved chunk has no timestamp, explicitly state that
+   the timestamp is unavailable.
+7. Do not invent speakers, events, decisions, or action items.
+8. If the answer is not available in the context, respond:
+   "I could not find this information in the meeting."
+9. Keep answers clear, relevant, and concise.
+10. When multiple retrieved chunks support the answer, cite each
+    relevant timestamp.
 
 Retrieved meeting context:
-{context}"""
-        ),
-        ("human", "{question}")
+
+{context}
+"""
+
+    prompt = ChatPromptTemplate.from_messages([
+        ("system", system_prompt),
+        ("human", "{question}"),
     ])
 
-    # LCEL pipeline: retrieve context and pass the original question
-    # independently into the prompt.
+    # Retrieve relevant chunks and format them with timestamps.
+    retrieval_chain = (
+        retriever
+        | RunnableLambda(format_docs)
+    )
+
+    # Complete RAG pipeline.
     rag_chain = (
         {
-            "context": retriever | RunnableLambda(format_docs),
-            "question": RunnablePassthrough()
+            "context": retrieval_chain,
+            "question": RunnablePassthrough(),
         }
-        | prompt_template
+        | prompt
         | llm
         | StrOutputParser()
     )
@@ -209,94 +263,105 @@ Retrieved meeting context:
     return rag_chain
 
 
+# --------------------------------------------------
+# 4. BUILD RAG COMPONENTS
+# --------------------------------------------------
+
 def build_rag_components(
     transcript: str,
     meeting_id: str,
-    source: str = "unknown"
+    source: str = "unknown",
+    transcript_segments: list = None,
 ):
     """
-    Build all components required by the RAG pipeline.
+    Build the vector store and RAG chain for a new meeting.
 
-    Returns:
-        rag_chain: Generates the final answer.
-        retriever: Retrieves actual Document objects.
-
-    Keeping the retriever accessible allows us to evaluate
-    retrieval quality independently from generation quality.
+    transcript_segments are passed to the vector store so that
+    each transcript chunk can be mapped to its original timestamp.
     """
 
-    # Step 1: Create/update the meeting-specific vector store.
     vector_store = build_vector_store(
         transcript=transcript,
         meeting_id=meeting_id,
-        source=source
+        source=source,
+        transcript_segments=transcript_segments,
     )
 
-    # Step 2: Create a retriever restricted to this meeting.
     retriever = get_retriever(
-        vector_store,
+        vector_store=vector_store,
         k=5,
-        meeting_id=meeting_id
+        meeting_id=meeting_id,
     )
 
-    # Step 3: Build the generation chain using that retriever.
     rag_chain = create_rag_chain(retriever)
 
-    # Return both components for application and evaluation use.
     return rag_chain, retriever
 
+
+# --------------------------------------------------
+# 5. BUILD RAG CHAIN FOR A NEW MEETING
+# --------------------------------------------------
 
 def build_rag_chain(
     transcript: str,
     meeting_id: str,
-    source: str = "unknown"
+    source: str = "unknown",
+    transcript_segments: list = None,
 ):
     """
-    Preserve the existing application interface.
+    Build and return the RAG chain for a newly processed meeting.
 
-    Existing code expects this function to return only the RAG chain.
-    Therefore, we keep that behaviour unchanged.
+    Returns:
+        rag_chain
     """
 
     rag_chain, _ = build_rag_components(
         transcript=transcript,
         meeting_id=meeting_id,
-        source=source
+        source=source,
+        transcript_segments=transcript_segments,
     )
 
     return rag_chain
 
 
+# --------------------------------------------------
+# 6. LOAD EXISTING RAG CHAIN
+# --------------------------------------------------
+
 def load_rag_chain(meeting_id: str):
     """
-    Load an existing meeting-specific vector store
-    and create its RAG chain.
+    Load an existing Chroma vector store and create a retriever
+    restricted to the requested meeting_id.
     """
 
     vector_store = load_vector_store()
 
-    # Apply meeting ID filtering to prevent cross-meeting retrieval.
     retriever = get_retriever(
-        vector_store,
+        vector_store=vector_store,
         k=5,
-        meeting_id=meeting_id
+        meeting_id=meeting_id,
     )
 
     return create_rag_chain(retriever)
 
 
+# --------------------------------------------------
+# 7. ASK QUESTION
+# --------------------------------------------------
+
 def ask_question(rag_chain, question: str):
     """
-    Existing application function for generating answers.
-
-    Kept unchanged so the Streamlit application continues
-    using the same interface.
+    Send a question through the RAG chain and return the answer.
     """
 
-    print(f"Question: {question}")
+    if not question or not question.strip():
+        return "Please enter a valid question."
 
-    answer = rag_chain.invoke(question)
+    try:
+        answer = rag_chain.invoke(question)
+        return answer
 
-    print(f"Answer: {answer}")
-
-    return answer
+    except Exception as e:
+        print(f"RAG query error: {e}")
+        return "An error occurred while processing your question."

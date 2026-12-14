@@ -76,9 +76,13 @@
 
 
 
-from dotenv import load_dotenv
+
+
+import os
 import uuid
 from pathlib import Path
+
+from dotenv import load_dotenv
 
 from utils.audio_processor import process_input
 from core.transcriber import transcribe_all
@@ -87,135 +91,147 @@ from core.summarize import summarize, generate_title
 from core.extractor import (
     extract_action_items,
     extract_decisions,
-    extract_questions
+    extract_questions,
 )
 
-# Load API keys and other environment variables from .env
 load_dotenv()
 
 
-def save_evaluation_transcript(
-    transcript: str,
-    meeting_id: str
-) -> Path:
-    """
-    Save the complete original transcript for RAG evaluation.
-
-    Each transcript is stored using its unique meeting ID.
-    This allows us to trace evaluation questions back to
-    the original meeting transcript.
-    """
-
-    # Resolve the transcript directory relative to this file.
-    # This avoids issues when the application is launched
-    # from a different working directory.
-    transcript_dir = (
-        Path(__file__).resolve().parent
-        / "evaluation"
-        / "dataset"
-        / "transcripts"
-    )
-
-    # Create the directory automatically if it doesn't exist.
+def save_evaluation_transcript(meeting_id: str, transcript: str) -> None:
+    """Save transcript for the evaluation dataset."""
+    transcript_dir = Path("evaluation/dataset/transcripts")
     transcript_dir.mkdir(parents=True, exist_ok=True)
 
-    # Use the meeting ID as the transcript filename.
     transcript_path = transcript_dir / f"{meeting_id}.txt"
-
-    # Save the original transcript without changing its content.
-    transcript_path.write_text(
-        transcript,
-        encoding="utf-8"
-    )
-
-    print(f"Evaluation transcript saved: {transcript_path}")
-
-    return transcript_path
+    transcript_path.write_text(transcript, encoding="utf-8")
 
 
 def run_pipeline(source: str, language: str = "english") -> dict:
-    print("Starting ConvoInsight...")
+    """
+    Process audio/video and generate meeting intelligence.
 
-    # Generate a unique ID to identify this meeting throughout the pipeline
-    meeting_id = f"meeting_{uuid.uuid4().hex[:12]}"
+    Returns transcript text, timestamped segments, meeting insights,
+    and the RAG chain.
+    """
 
-    print(f"Meeting ID: {meeting_id}")
+    # 1. Generate a unique ID for this meeting
+    meeting_id = str(uuid.uuid4())
 
-    # Step 1: Extract and process audio from YouTube URL or local file
-    chunks = process_input(source)
+    print("\n[1/6] Processing audio/video...")
 
-    # Step 2: Convert audio chunks into a complete transcript using Whisper
-    transcript = transcribe_all(chunks)
+    # Get audio chunks and their starting offsets in the original recording.
+    chunks, chunk_offsets = process_input(
+        source,
+        return_offsets=True,
+    )
 
-    print("Raw transcription (first 500 characters):", transcript[:500])
+    print(f"Created {len(chunks)} audio chunks.")
 
-    # Step 2A: Save the complete transcript for future evaluation
-    # This happens before summarization or RAG chunking.
-    save_evaluation_transcript(transcript, meeting_id)
+    # 2. Transcribe chunks and preserve global timestamps
+    print("\n[2/6] Transcribing audio...")
 
-    # Step 3: Generate structured meeting insights from the transcript
+    transcription_result = transcribe_all(
+        chunks=chunks,
+        language=language,
+        chunk_offsets=chunk_offsets,
+    )
+
+    transcript = transcription_result["text"]
+    transcript_segments = transcription_result["segments"]
+
+    if not transcript.strip():
+        raise ValueError("Transcription is empty. Cannot continue.")
+
+    print(f"Transcription completed: {len(transcript_segments)} segments.")
+
+    # Save transcript for evaluation
+    save_evaluation_transcript(meeting_id, transcript)
+
+    # 3. Generate meeting title and summary
+    print("\n[3/6] Generating meeting summary...")
+
     title = generate_title(transcript)
-    summary = summarize(transcript)
+    meeting_summary = summarize(transcript)
+
+    # 4. Extract meeting insights
+    print("\n[4/6] Extracting meeting insights...")
+
     action_items = extract_action_items(transcript)
     decisions = extract_decisions(transcript)
     questions = extract_questions(transcript)
 
-    # Step 4: Build the vector store and RAG chain for this specific meeting
+    # 5. Build timestamp-aware RAG pipeline
+    print("\n[5/6] Building RAG pipeline...")
+
     rag_chain = build_rag_chain(
         transcript=transcript,
         meeting_id=meeting_id,
-        source=source
+        source=source,
+        transcript_segments=transcript_segments,
     )
 
-    # Return all meeting information, including its unique ID
+    print("\n[6/6] Pipeline completed successfully.")
+
     return {
         "meeting_id": meeting_id,
         "source": source,
         "transcript": transcript,
+        "transcript_segments": transcript_segments,
         "title": title,
-        "summary": summary,
+        "summary": meeting_summary,
         "action_items": action_items,
         "decisions": decisions,
         "questions": questions,
-        "rag_chain": rag_chain
+        "rag_chain": rag_chain,
     }
 
 
 if __name__ == "__main__":
+    source = input("Enter YouTube URL or local media path: ").strip()
 
-    # Get meeting source and preferred language from the user
-    source = input("Enter YouTube URL or local file path: ").strip()
-    language = input("Language (english/hindi): ").strip() or "english"
+    language = input(
+        "Enter language (english/hindi): "
+    ).strip().lower() or "english"
 
-    # Execute the complete meeting processing pipeline
-    result = run_pipeline(source, language)
+    try:
+        result = run_pipeline(source, language)
 
-    print("\n" + "=" * 60)
-    print(f"\nMeeting ID: {result['meeting_id']}")
-    print(f"\nTitle: {result['title']}")
-    print(f"\nSummary:\n{result['summary']}")
-    print(f"\nAction Items:\n{result['action_items']}")
-    print(f"\nDecisions:\n{result['decisions']}")
-    print(f"\nOpen Questions:\n{result['questions']}")
-    print("=" * 60)
+        print("\n" + "=" * 60)
+        print("MEETING TITLE")
+        print("=" * 60)
+        print(result["title"])
 
-    # Start an interactive RAG-based conversation about this meeting
-    print("\nChat with your meeting (type 'exit' to quit)")
+        print("\nMEETING SUMMARY")
+        print("=" * 60)
+        print(result["summary"])
 
-    rag_chain = result["rag_chain"]
+        print("\nACTION ITEMS")
+        print("=" * 60)
+        print(result["action_items"])
 
-    while True:
-        question = input("\nYou: ").strip()
+        print("\nDECISIONS")
+        print("=" * 60)
+        print(result["decisions"])
 
-        # Stop the conversation when the user enters an exit command
-        if question.lower() in ["exit", "quit", "q"]:
-            print("Exiting ConvoInsight...")
-            break
+        print("\nOPEN QUESTIONS")
+        print("=" * 60)
+        print(result["questions"])
 
-        if not question:
-            continue
+        print("\nCHAT WITH YOUR MEETING (type 'exit' to stop)")
+        print("=" * 60)
 
-        # Retrieve relevant meeting context and generate an answer
-        answer = ask_question(rag_chain, question)
+        while True:
+            question = input("\nYou: ").strip()
 
-        print(f"\nAssistant: {answer}")
+            if question.lower() in {"exit", "quit"}:
+                break
+
+            if not question:
+                continue
+
+            answer = ask_question(result["rag_chain"], question)
+            print(f"\nConvoInsight: {answer}")
+
+    except Exception as error:
+        print(f"\nPipeline failed: {error}")
+        raise

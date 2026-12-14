@@ -170,6 +170,7 @@ DEFAULTS = {
     "source_label": None,
     "processed_at": None,
     "pending_prompt": None,
+    "seek_to_seconds": 0,
 }
 
 # Deep-copy defaults so mutable values such as the messages list are not shared.
@@ -270,6 +271,80 @@ def stream_text(text: str, delay: float = 0.012):
     for word in text.split(" "):
         yield word + " "
         time.sleep(delay)
+
+
+# ------------------------------------------------------------------ #
+# Timestamp citations & original media player
+# ------------------------------------------------------------------ #
+TIMESTAMP_RE = re.compile(
+    r"\[(\d{2}):(\d{2}):(\d{2})\s*[–—-]\s*"
+    r"(\d{2}):(\d{2}):(\d{2})\]"
+)
+
+
+def timestamp_to_seconds(hours, minutes, seconds):
+    """Convert HH:MM:SS into total seconds."""
+    return int(hours) * 3600 + int(minutes) * 60 + int(seconds)
+
+
+def render_answer_with_timestamps(text: str, message_index: int):
+    """Render assistant text with clickable timestamp citation buttons."""
+    cursor = 0
+    citation_index = 0
+
+    for match in TIMESTAMP_RE.finditer(text):
+        before = text[cursor:match.start()]
+        if before:
+            st.markdown(before)
+
+        sh, sm, ss, eh, em, es = match.groups()
+        start_seconds = timestamp_to_seconds(sh, sm, ss)
+        citation = f"{sh}:{sm}:{ss}–{eh}:{em}:{es}"
+
+        if st.button(
+            f"▶ {citation}",
+            key=f"timestamp_{message_index}_{citation_index}",
+            help=f"Play recording from {sh}:{sm}:{ss}",
+        ):
+            st.session_state.seek_to_seconds = start_seconds
+            st.rerun()
+
+        cursor = match.end()
+        citation_index += 1
+
+    remainder = text[cursor:]
+    if remainder:
+        st.markdown(remainder)
+
+
+def render_media_player(result: dict):
+    """Display original media and request playback from the selected timestamp."""
+    source = result.get("source")
+    if not source:
+        st.warning("Original media source is unavailable.")
+        return
+
+    source = str(source)
+    seek_time = max(0, int(st.session_state.seek_to_seconds or 0))
+    extension = os.path.splitext(source.split("?", 1)[0])[1].lower()
+
+    st.markdown("### Original Recording")
+
+    try:
+        if extension in {".mp3", ".wav", ".m4a"}:
+            st.audio(source, start_time=seek_time)
+        else:
+            st.video(source, start_time=seek_time)
+
+        if seek_time:
+            st.caption(
+                "Playback start requested: "
+                f"{seek_time // 3600:02d}:"
+                f"{(seek_time % 3600) // 60:02d}:"
+                f"{seek_time % 60:02d}"
+            )
+    except Exception as exc:
+        st.error(f"Unable to load the original recording: {exc}")
 
 
 SECTION_META = {
@@ -459,18 +534,26 @@ def render_transcript(view: dict):
 
 def render_chat(result: dict):
     left, right = st.columns([5, 1])
+
     with left:
-        render_page_header("Chat", "Ask questions about this video.")
+        render_page_header(
+            "Chat",
+            "Ask questions about this video. Click timestamps to jump to the recording.",
+        )
+
     with right:
-        if st.session_state.messages and st.button("Clear chat", key="clear_chat",
-                                                   use_container_width=True):
+        if st.session_state.messages and st.button(
+            "Clear chat",
+            key="clear_chat",
+            use_container_width=True,
+        ):
             st.session_state.messages = []
             st.rerun()
 
-    # Input is pinned to the bottom of the page
     typed = st.chat_input("Ask a question about this video...")
     prompt = typed or st.session_state.pending_prompt
     st.session_state.pending_prompt = None
+
     if prompt:
         st.session_state.messages.append({"role": "user", "content": prompt})
 
@@ -487,32 +570,40 @@ def render_chat(result: dict):
             "Give me a 3-bullet recap.",
         ]
         cols = st.columns(2)
-        for i, s in enumerate(suggestions):
-            if cols[i % 2].button(s, key=f"sugg_{i}", use_container_width=True):
-                st.session_state.pending_prompt = s
+        for i, suggestion in enumerate(suggestions):
+            if cols[i % 2].button(
+                suggestion, key=f"sugg_{i}", use_container_width=True
+            ):
+                st.session_state.pending_prompt = suggestion
                 st.rerun()
     else:
-        for msg in st.session_state.messages:
+        for index, msg in enumerate(st.session_state.messages):
             with st.chat_message(msg["role"]):
-                st.markdown(msg["content"])
+                if msg["role"] == "assistant":
+                    render_answer_with_timestamps(msg["content"], index)
+                else:
+                    st.markdown(msg["content"])
 
     if prompt:
-        with st.chat_message("assistant"):
-            try:
-                # Ensure this RAG chain belongs to the currently active meeting.
-                result_meeting_id = result.get("meeting_id")
-                active_meeting_id = st.session_state.meeting_id
-                if not result_meeting_id or result_meeting_id != active_meeting_id:
-                    raise ValueError("Active meeting ID does not match the RAG chain.")
+        try:
+            result_meeting_id = result.get("meeting_id")
+            active_meeting_id = st.session_state.meeting_id
+            if not result_meeting_id or result_meeting_id != active_meeting_id:
+                raise ValueError(
+                    "Active meeting ID does not match the RAG chain."
+                )
 
-                with st.spinner("Thinking..."):
-                    answer = ask_question(result["rag_chain"], prompt)
-                answer = str(answer)
-                st.write_stream(stream_text(answer))
-            except Exception as e:  # noqa: BLE001
-                answer = f"Sorry, I hit an error: {e}"
-                st.error(answer)
-        st.session_state.messages.append({"role": "assistant", "content": answer})
+            with st.spinner("Thinking..."):
+                answer = ask_question(result["rag_chain"], prompt)
+
+            st.session_state.messages.append({
+                "role": "assistant",
+                "content": str(answer),
+            })
+            st.rerun()
+
+        except Exception as exc:
+            st.error(f"Sorry, I hit an error: {exc}")
 
 
 # ------------------------------------------------------------------ #
@@ -614,6 +705,7 @@ if process_clicked:
             st.session_state.meeting_id = new_result.get("meeting_id")
             st.session_state.messages = []
             st.session_state.pending_prompt = None
+            st.session_state.seek_to_seconds = 0
             st.session_state.source_label = label
             st.session_state.processed_at = datetime.now().strftime("%d %b %Y, %H:%M")
             st.rerun()
@@ -653,6 +745,9 @@ if not view:
     st.stop()
 
 render_hero(view)
+
+# Keep the original recording available across all sections.
+render_media_player(result)
 
 if section == "overview":
     render_overview(view)

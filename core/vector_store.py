@@ -838,6 +838,108 @@ RERANK_CANDIDATES = 15
 
 
 # ---------------------------------------------------------
+# TIMESTAMP UTILITIES
+# ---------------------------------------------------------
+
+def format_timestamp(seconds: float) -> str:
+    """
+    Convert seconds into HH:MM:SS format.
+
+    Example:
+        155 seconds -> 00:02:35
+    """
+
+    seconds = max(0, int(seconds))
+
+    hours = seconds // 3600
+    minutes = (seconds % 3600) // 60
+    remaining_seconds = seconds % 60
+
+    return f"{hours:02d}:{minutes:02d}:{remaining_seconds:02d}"
+
+
+def build_timestamped_transcript(transcript_segments: list):
+    """
+    Build transcript text while tracking the character positions
+    and timestamps of every Whisper segment.
+
+    Character positions allow us to map RAG chunks back
+    to their original audio timestamps.
+    """
+
+    text_parts = []
+    segment_positions = []
+
+    current_position = 0
+
+    for segment in transcript_segments:
+
+        segment_text = segment["text"].strip()
+
+        if not segment_text:
+            continue
+
+        # Add a separator between transcript segments.
+        if text_parts:
+            current_position += 1
+
+        start_char = current_position
+        end_char = start_char + len(segment_text)
+
+        text_parts.append(segment_text)
+
+        segment_positions.append({
+            "start_char": start_char,
+            "end_char": end_char,
+            "start_time": float(segment["start"]),
+            "end_time": float(segment["end"])
+        })
+
+        current_position = end_char
+
+    complete_transcript = " ".join(text_parts)
+
+    return complete_transcript, segment_positions
+
+
+def get_chunk_timestamps(
+    chunk_start: int,
+    chunk_end: int,
+    segment_positions: list
+):
+    """
+    Find all Whisper segments overlapping a RAG chunk.
+
+    Returns the earliest start time and latest end time
+    among those segments.
+    """
+
+    overlapping_segments = [
+        segment
+        for segment in segment_positions
+        if (
+            segment["start_char"] < chunk_end
+            and segment["end_char"] > chunk_start
+        )
+    ]
+
+    if not overlapping_segments:
+        return None, None
+
+    start_time = min(
+        segment["start_time"]
+        for segment in overlapping_segments
+    )
+
+    end_time = max(
+        segment["end_time"]
+        for segment in overlapping_segments
+    )
+
+    return start_time, end_time
+
+
+# ---------------------------------------------------------
 # EMBEDDINGS
 # ---------------------------------------------------------
 
@@ -860,17 +962,40 @@ def get_embeddings():
 def build_vector_store(
     transcript: str,
     meeting_id: str,
-    source: str = "unknown"
+    source: str = "unknown",
+    transcript_segments: list = None
 ) -> Chroma:
 
     print(f"Building vector store for meeting: {meeting_id}")
 
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=500,
-        chunk_overlap=50
+        chunk_overlap=50,
+        add_start_index=True
     )
 
-    chunks = splitter.split_text(transcript)
+    segment_positions = []
+
+    # Build transcript from Whisper segments when available.
+    if transcript_segments:
+
+        timestamped_transcript, segment_positions = (
+            build_timestamped_transcript(transcript_segments)
+        )
+
+        # Use the segment-derived text as the canonical transcript
+        # for chunking so character positions remain aligned.
+        transcript_for_chunking = timestamped_transcript
+
+    else:
+
+        # Fallback for older transcripts without timestamps.
+        transcript_for_chunking = transcript
+
+    # Split transcript into documents while preserving character offsets.
+    chunks = splitter.create_documents(
+        [transcript_for_chunking]
+    )
 
     if not chunks:
         raise ValueError("Transcript produced no chunks.")
@@ -879,30 +1004,55 @@ def build_vector_store(
     docs = []
 
     # Generate contextual descriptions for every transcript chunk.
-    for index, chunk in enumerate(chunks):
+    for index, chunk_doc in enumerate(chunks):
+
+        chunk = chunk_doc.page_content
+        chunk_start = chunk_doc.metadata.get("start_index", -1)
 
         print(f"Contextualizing chunk {index + 1}/{len(chunks)}")
 
         generated_context = contextualizer.generate_context(
-            transcript=transcript,
+            transcript=transcript_for_chunking,
             chunk=chunk
         )
 
-        # Store context + original text for retrieval.
         contextualized_content = (
             generated_context + "\n\n" + chunk
         )
 
+        # Base metadata shared by every chunk.
+        metadata = {
+            "meeting_id": meeting_id,
+            "chunk_index": index,
+            "source": source,
+            "context": generated_context,
+            "original_chunk": chunk
+        }
+
+        # Attach original recording timestamps when available.
+        if segment_positions and chunk_start >= 0:
+
+            chunk_end = chunk_start + len(chunk)
+
+            start_time, end_time = get_chunk_timestamps(
+                chunk_start=chunk_start,
+                chunk_end=chunk_end,
+                segment_positions=segment_positions
+            )
+
+            if start_time is not None and end_time is not None:
+
+                metadata.update({
+                    "start_time": float(start_time),
+                    "end_time": float(end_time),
+                    "start_timestamp": format_timestamp(start_time),
+                    "end_timestamp": format_timestamp(end_time)
+                })
+
         docs.append(
             Document(
                 page_content=contextualized_content,
-                metadata={
-                    "meeting_id": meeting_id,
-                    "chunk_index": index,
-                    "source": source,
-                    "context": generated_context,
-                    "original_chunk": chunk
-                }
+                metadata=metadata
             )
         )
 
@@ -932,7 +1082,15 @@ def build_vector_store(
         ids=ids
     )
 
-    print(f"Stored {len(docs)} chunks for {meeting_id}.")
+    timestamped_count = sum(
+        1 for doc in docs
+        if "start_time" in doc.metadata
+    )
+
+    print(
+        f"Stored {len(docs)} chunks for {meeting_id}. "
+        f"Timestamped chunks: {timestamped_count}"
+    )
 
     return vector_store
 
@@ -966,8 +1124,6 @@ def get_retriever(
     if not meeting_id:
         raise ValueError("meeting_id is required.")
 
-    # Baseline retrieves k candidates.
-    # Reranked pipeline retrieves a larger candidate pool.
     candidate_k = (
         max(k * 3, RERANK_CANDIDATES)
         if use_reranker
@@ -1003,7 +1159,6 @@ def get_retriever(
 
     bm25_retriever.k = candidate_k
 
-    # Load the Cross-Encoder only when required.
     reranker = (
         CrossEncoderReranker()
         if use_reranker
@@ -1057,13 +1212,12 @@ def get_retriever(
             reverse=True
         )
 
-        # 4. Select the RRF candidate pool.
         candidates = [
             document_lookup[key]
             for key in ranked_keys[:candidate_k]
         ]
 
-        # 5. Apply Cross-Encoder only in reranked mode.
+        # 4. Cross-Encoder reranking.
         if use_reranker:
 
             final_candidates = reranker.rerank(
@@ -1074,10 +1228,10 @@ def get_retriever(
 
         else:
 
-            # Baseline: directly use the RRF top-k ranking.
             final_candidates = candidates[:k]
 
-        # 6. Return original transcript chunks to the LLM.
+        # 5. Return original transcript text with its metadata.
+        # Timestamp metadata is retained for source citations.
         final_docs = []
 
         for doc in final_candidates:
@@ -1105,4 +1259,3 @@ def get_retriever(
         return final_docs
 
     return RunnableLambda(hybrid_search)
-
